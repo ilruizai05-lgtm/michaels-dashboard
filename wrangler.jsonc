@@ -13,5 +13,13 @@
       "database_name": "michaels-dashboard-db",
       "database_id": "d16749c1-4c2c-460e-a238-75fe5241a62f"
     }
-  ]
+  ],
+  "previews": {
+    "d1_databases": [
+      {
+        "binding": "DB",
+        "database_id": "d16749c1-4c2c-460e-a238-75fe5241a62f"
+      }
+    ]
+  }
 }
