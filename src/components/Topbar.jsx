@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useApp } from '../store.jsx'
-import { sources, rentals, customers } from '../data/mockData.js'
+import { sources, rentals } from '../data/mockData.js'
 import Icon from './Icons.jsx'
 
 // Global search across watches, customers and properties + quick-add repair
@@ -18,7 +18,7 @@ export default function Topbar({ onMenu }) {
       if (`${r.ticket} ${r.watch} ${r.customer}`.toLowerCase().includes(term))
         out.push({ id: r.id, label: `${r.ticket} · ${r.watch} · ${r.customer}`, kind: 'Repair', route: 'watches' })
     }
-    for (const c of customers) {
+    for (const c of state.customers) {
       if (`${c.name} ${c.contact}`.toLowerCase().includes(term))
         out.push({ id: c.id, label: c.name, kind: 'Customer', route: 'customers' })
     }
@@ -27,7 +27,7 @@ export default function Topbar({ onMenu }) {
         out.push({ id: r.id, label: `${r.property} · ${r.tenant}`, kind: 'Rental', route: 'rentals' })
     }
     return out.slice(0, 6)
-  }, [q, state.repairs])
+  }, [q, state.repairs, state.customers])
 
   return (
     <header className="sticky top-0 z-20 flex items-center gap-3 border-b border-rule bg-cream/90 px-4 py-3 backdrop-blur sm:px-6">

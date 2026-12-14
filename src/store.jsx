@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useMemo, useReducer } from 'react'
-import { initialRepairs, initialActivity } from './data/mockData.js'
+import { initialRepairs, initialActivity, customers as initialCustomers } from './data/mockData.js'
 
 // ─────────────────────────────────────────────────────────────────────────
 // App store.
 //
 // Access: on load we ask the backend (/api/me) whether a password is required
-// and whether this browser is already signed in. If a password is required and
-// we're not signed in, the login screen shows. If no password is set on the
-// server, or the backend can't be reached (local dev), the app opens normally.
+// and whether this browser is signed in. If a password is required and we're
+// not signed in, the login screen shows; otherwise the app opens.
 //
-// Repair tickets load from and save to the backend (D1) via /api/repairs.
-// Rentals, customers, finances and the activity log are still sample data.
+// Persistent (from the backend / D1): repair tickets, customers (built from
+// intake) and the activity log. Rentals and finances are still sample data.
+// If the API can't be reached (local dev), we fall back to sample data.
 // ─────────────────────────────────────────────────────────────────────────
 
 const AppContext = createContext(null)
@@ -21,6 +21,17 @@ const STATUS_META = {
   'Waiting on parts': { pill: 'gold', detail: 'Waiting on parts on order' },
   'Contact for pickup': { pill: 'green', detail: 'Ready — contact customer for pickup' },
   Completed: { pill: 'gray', detail: 'Completed · picked up' },
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+function formatWhen(ts) {
+  if (!ts) return ''
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000))
+  if (s < 60) return 'Just now'
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`
+  const d = new Date(ts)
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}`
 }
 
 function buildRepair(form) {
@@ -36,23 +47,59 @@ function buildRepair(form) {
   }
 }
 
-// Pull the real ticket list from the backend (no-op on failure / local dev).
+// ── Backend loaders (no-op on failure / local dev) ───────────────────────────
 function loadRepairs(dispatch) {
   fetch('/api/repairs')
     .then((res) => res.json())
     .then((data) => {
-      if (data && data.ok && Array.isArray(data.repairs)) {
-        dispatch({ type: 'SET_REPAIRS', repairs: data.repairs })
+      if (data && data.ok && Array.isArray(data.repairs)) dispatch({ type: 'SET_REPAIRS', repairs: data.repairs })
+    })
+    .catch(() => {})
+}
+function loadCustomers(dispatch) {
+  fetch('/api/customers')
+    .then((res) => res.json())
+    .then((data) => {
+      if (data && data.ok && Array.isArray(data.customers)) {
+        dispatch({
+          type: 'SET_CUSTOMERS',
+          customers: data.customers.map((c) => ({
+            id: c.id,
+            name: c.name,
+            contact: c.contact,
+            watches: c.watches,
+            lastVisit: c.last_visit,
+          })),
+        })
       }
     })
     .catch(() => {})
 }
+function loadActivity(dispatch) {
+  fetch('/api/activity')
+    .then((res) => res.json())
+    .then((data) => {
+      if (data && data.ok && Array.isArray(data.activity)) {
+        dispatch({
+          type: 'SET_ACTIVITY',
+          activity: data.activity.map((a) => ({ id: a.id, who: a.who, what: a.what, kind: a.kind, when: formatWhen(a.ts) })),
+        })
+      }
+    })
+    .catch(() => {})
+}
+function loadAll(dispatch) {
+  loadRepairs(dispatch)
+  loadCustomers(dispatch)
+  loadActivity(dispatch)
+}
 
 const initialState = {
-  booting: true, // true while we check /api/me
-  user: null, // null = logged out (shows the sign-in screen)
+  booting: true,
+  user: null,
   route: 'dashboard',
-  repairs: initialRepairs, // fallback until the backend responds
+  repairs: initialRepairs, // fallbacks until the backend responds
+  customers: initialCustomers,
   activity: initialActivity,
   toast: null,
 }
@@ -84,6 +131,12 @@ function reducer(state, action) {
 
     case 'SET_REPAIRS':
       return { ...state, repairs: action.repairs }
+
+    case 'SET_CUSTOMERS':
+      return { ...state, customers: action.customers }
+
+    case 'SET_ACTIVITY':
+      return { ...state, activity: action.activity }
 
     case 'ADD_REPAIR': {
       const repair = action.repair
@@ -158,8 +211,6 @@ function reducer(state, action) {
 export function AppProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState)
 
-  // On first mount, check whether we're signed in (or whether a password is
-  // even required). Load tickets once we know we're allowed in.
   useEffect(() => {
     let cancelled = false
     fetch('/api/me')
@@ -167,15 +218,14 @@ export function AppProvider({ children }) {
       .then((data) => {
         if (cancelled) return
         if (data && data.ok && (!data.authRequired || data.authenticated)) {
-          dispatch({ type: 'BOOT', user: account }) // open, or already signed in
-          loadRepairs(dispatch)
+          dispatch({ type: 'BOOT', user: account })
+          loadAll(dispatch)
         } else {
-          dispatch({ type: 'BOOT', user: null }) // password required → show login
+          dispatch({ type: 'BOOT', user: null })
         }
       })
       .catch(() => {
-        // No backend reachable (local dev) → open with sample data.
-        if (!cancelled) dispatch({ type: 'BOOT', user: account })
+        if (!cancelled) dispatch({ type: 'BOOT', user: account }) // local dev → open, sample data
       })
     return () => {
       cancelled = true
@@ -184,7 +234,6 @@ export function AppProvider({ children }) {
 
   const value = useMemo(() => {
     const actions = {
-      // Returns { ok } or { ok:false, error } so the login screen can show it.
       login: async (password) => {
         try {
           const res = await fetch('/api/login', {
@@ -195,7 +244,7 @@ export function AppProvider({ children }) {
           const data = await res.json()
           if (data && data.ok) {
             dispatch({ type: 'LOGIN' })
-            loadRepairs(dispatch)
+            loadAll(dispatch)
             return { ok: true }
           }
           return { ok: false, error: (data && data.error) || 'Incorrect password' }
@@ -217,8 +266,13 @@ export function AppProvider({ children }) {
         fetch('/api/repairs', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(repair),
-        }).catch(() => {})
+          body: JSON.stringify({ ...repair, phone: form.contact || '' }),
+        })
+          .then(() => {
+            loadCustomers(dispatch) // customer was built from this intake
+            loadActivity(dispatch)
+          })
+          .catch(() => {})
       },
 
       setRepairStatus: (id, status) => {
@@ -228,7 +282,9 @@ export function AppProvider({ children }) {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ status, pill: meta.pill, detail: meta.detail }),
-        }).catch(() => {})
+        })
+          .then(() => loadActivity(dispatch))
+          .catch(() => {})
       },
 
       clearToast: () => dispatch({ type: 'CLEAR_TOAST' }),
