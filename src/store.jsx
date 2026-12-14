@@ -4,27 +4,25 @@ import { initialRepairs, initialActivity } from './data/mockData.js'
 // ─────────────────────────────────────────────────────────────────────────
 // App store.
 //
-// Repair tickets are real now: they load from and save to the backend
-// (Cloudflare D1) via /api/repairs, so a logged repair survives a refresh.
-// If the API can't be reached (e.g. `npm run dev` with no Worker), we fall
-// back to the sample data so the UI still renders.
+// Access: on load we ask the backend (/api/me) whether a password is required
+// and whether this browser is already signed in. If a password is required and
+// we're not signed in, the login screen shows. If no password is set on the
+// server, or the backend can't be reached (local dev), the app opens normally.
 //
+// Repair tickets load from and save to the backend (D1) via /api/repairs.
 // Rentals, customers, finances and the activity log are still sample data.
-// Single-user: Michael is the only account.
 // ─────────────────────────────────────────────────────────────────────────
 
 const AppContext = createContext(null)
 
 export const account = { name: 'Michael', label: 'Owner', initials: 'M' }
 
-// Status pipeline metadata (shared by the UI and the save calls).
 const STATUS_META = {
   'Waiting on parts': { pill: 'gold', detail: 'Waiting on parts on order' },
   'Contact for pickup': { pill: 'green', detail: 'Ready — contact customer for pickup' },
   Completed: { pill: 'gray', detail: 'Completed · picked up' },
 }
 
-// Build a new repair record from the intake form.
 function buildRepair(form) {
   return {
     id: `w${Date.now()}${Math.floor(Math.random() * 1000)}`,
@@ -38,7 +36,20 @@ function buildRepair(form) {
   }
 }
 
+// Pull the real ticket list from the backend (no-op on failure / local dev).
+function loadRepairs(dispatch) {
+  fetch('/api/repairs')
+    .then((res) => res.json())
+    .then((data) => {
+      if (data && data.ok && Array.isArray(data.repairs)) {
+        dispatch({ type: 'SET_REPAIRS', repairs: data.repairs })
+      }
+    })
+    .catch(() => {})
+}
+
 const initialState = {
+  booting: true, // true while we check /api/me
   user: null, // null = logged out (shows the sign-in screen)
   route: 'dashboard',
   repairs: initialRepairs, // fallback until the backend responds
@@ -51,6 +62,9 @@ const nextId = (prefix) => `${prefix}${++seq}`
 
 function reducer(state, action) {
   switch (action.type) {
+    case 'BOOT':
+      return { ...state, booting: false, user: action.user }
+
     case 'LOGIN':
       return {
         ...state,
@@ -113,7 +127,6 @@ function reducer(state, action) {
         },
         ...state.activity,
       ]
-      // "Contact for pickup" fires the Twilio SMS automation.
       if (action.status === 'Contact for pickup') {
         activity.unshift({
           id: nextId('a'),
@@ -145,19 +158,24 @@ function reducer(state, action) {
 export function AppProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState)
 
-  // Load repair tickets from the backend on first mount. On any failure we
-  // keep the sample data already in state.
+  // On first mount, check whether we're signed in (or whether a password is
+  // even required). Load tickets once we know we're allowed in.
   useEffect(() => {
     let cancelled = false
-    fetch('/api/repairs')
+    fetch('/api/me')
       .then((res) => res.json())
       .then((data) => {
-        if (!cancelled && data && data.ok && Array.isArray(data.repairs)) {
-          dispatch({ type: 'SET_REPAIRS', repairs: data.repairs })
+        if (cancelled) return
+        if (data && data.ok && (!data.authRequired || data.authenticated)) {
+          dispatch({ type: 'BOOT', user: account }) // open, or already signed in
+          loadRepairs(dispatch)
+        } else {
+          dispatch({ type: 'BOOT', user: null }) // password required → show login
         }
       })
       .catch(() => {
-        /* offline / local dev — keep the fallback sample data */
+        // No backend reachable (local dev) → open with sample data.
+        if (!cancelled) dispatch({ type: 'BOOT', user: account })
       })
     return () => {
       cancelled = true
@@ -166,8 +184,31 @@ export function AppProvider({ children }) {
 
   const value = useMemo(() => {
     const actions = {
-      login: () => dispatch({ type: 'LOGIN' }),
-      logout: () => dispatch({ type: 'LOGOUT' }),
+      // Returns { ok } or { ok:false, error } so the login screen can show it.
+      login: async (password) => {
+        try {
+          const res = await fetch('/api/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ password }),
+          })
+          const data = await res.json()
+          if (data && data.ok) {
+            dispatch({ type: 'LOGIN' })
+            loadRepairs(dispatch)
+            return { ok: true }
+          }
+          return { ok: false, error: (data && data.error) || 'Incorrect password' }
+        } catch {
+          return { ok: false, error: 'Could not reach the server. Please try again.' }
+        }
+      },
+
+      logout: () => {
+        fetch('/api/logout', { method: 'POST' }).catch(() => {})
+        dispatch({ type: 'LOGOUT' })
+      },
+
       navigate: (route) => dispatch({ type: 'NAVIGATE', route }),
 
       addRepair: (form) => {

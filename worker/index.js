@@ -1,14 +1,16 @@
 // ─────────────────────────────────────────────────────────────────────────
 // Michael's Dashboard — backend Worker (Phase 2)
 //
-// Serves the built front-end (the SPA in ./dist via the ASSETS binding) and
-// handles API routes under /api/*. Repair tickets are stored in a Cloudflare
-// D1 database (the DB binding) so they PERSIST — logging a repair survives a
-// refresh, unlike the browser-only prototype.
+// Serves the front-end (SPA in ./dist via ASSETS) and the /api/* routes.
+// Repair tickets live in a Cloudflare D1 database (DB binding) so they persist.
 //
-// Rentals, customers, finances and the activity log are still sample data in
-// the front-end; only repair tickets are real/persistent in this phase.
+// Access: the dashboard is gated by a single password, stored as the secret
+// DASHBOARD_PASSWORD. If that secret is NOT set, the site stays open (no gate)
+// so there's never a lockout — setting the secret turns the gate on, removing
+// it turns the gate off. A signed, HttpOnly cookie keeps Michael logged in.
 // ─────────────────────────────────────────────────────────────────────────
+
+const SESSION_TTL = 60 * 60 * 24 * 30 // 30 days, in seconds
 
 // Sample tickets seeded on first run so the dashboard isn't empty while we
 // build. These can be wiped once Michael starts logging real repairs.
@@ -45,7 +47,6 @@ async function ensureSchema(db) {
     const stmt = db.prepare(
       'INSERT INTO repairs (id, ticket, watch, customer, detail, status, pill, cost, sort_order) VALUES (?,?,?,?,?,?,?,?,?)',
     )
-    // Seed newest-first (w7 appears first in the UI); give descending sort_order.
     const batch = SEED.map((r, i) =>
       stmt.bind(r.id, r.ticket, r.watch, r.customer, r.detail, r.status, r.pill, r.cost, SEED.length - i),
     )
@@ -53,11 +54,72 @@ async function ensureSchema(db) {
   }
 }
 
-const json = (data, status = 200) =>
+const json = (data, status = 200, headers = {}) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
   })
+
+// ── Auth helpers ───────────────────────────────────────────────────────────
+const enc = new TextEncoder()
+
+function b64url(bytes) {
+  let s = btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+// Constant-time string compare.
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+async function hmac(key, data) {
+  const k = await crypto.subtle.importKey('raw', enc.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = await crypto.subtle.sign('HMAC', k, enc.encode(data))
+  return b64url(sig)
+}
+
+// A session token is base64url(JSON{exp}) + "." + hmac(password, payload).
+async function makeToken(password) {
+  const payload = b64url(enc.encode(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + SESSION_TTL })))
+  const sig = await hmac(password, payload)
+  return `${payload}.${sig}`
+}
+
+async function verifyToken(token, password) {
+  if (!token || !token.includes('.')) return false
+  const [payload, sig] = token.split('.')
+  const expected = await hmac(password, payload)
+  if (!timingSafeEqual(sig, expected)) return false
+  try {
+    const { exp } = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
+    return typeof exp === 'number' && exp > Math.floor(Date.now() / 1000)
+  } catch {
+    return false
+  }
+}
+
+function getCookie(request, name) {
+  const header = request.headers.get('Cookie') || ''
+  for (const part of header.split(';')) {
+    const [k, ...v] = part.trim().split('=')
+    if (k === name) return decodeURIComponent(v.join('='))
+  }
+  return null
+}
+
+function sessionCookie(value, maxAge) {
+  return `session=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`
+}
+
+// Is this request allowed to see protected data?
+async function isAuthed(request, env) {
+  if (!env.DASHBOARD_PASSWORD) return true // no password set → open, no lockout
+  return verifyToken(getCookie(request, 'session'), env.DASHBOARD_PASSWORD)
+}
 
 export default {
   async fetch(request, env) {
@@ -66,8 +128,39 @@ export default {
 
     if (path.startsWith('/api/')) {
       try {
+        // ── Public: health ─────────────────────────────────────────────
         if (path === '/api/health' && request.method === 'GET') {
           return json({ ok: true, service: "michael's-dashboard", phase: 2, time: new Date().toISOString() })
+        }
+
+        // ── Auth: who am I? ────────────────────────────────────────────
+        if (path === '/api/me' && request.method === 'GET') {
+          return json({
+            ok: true,
+            authRequired: Boolean(env.DASHBOARD_PASSWORD),
+            authenticated: await isAuthed(request, env),
+          })
+        }
+
+        // ── Auth: log in ───────────────────────────────────────────────
+        if (path === '/api/login' && request.method === 'POST') {
+          if (!env.DASHBOARD_PASSWORD) return json({ ok: true, open: true }) // nothing to check
+          const body = await request.json().catch(() => ({}))
+          if (typeof body.password === 'string' && timingSafeEqual(body.password, env.DASHBOARD_PASSWORD)) {
+            const token = await makeToken(env.DASHBOARD_PASSWORD)
+            return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(token, SESSION_TTL) })
+          }
+          return json({ ok: false, error: 'Incorrect password' }, 401)
+        }
+
+        // ── Auth: log out ──────────────────────────────────────────────
+        if (path === '/api/logout' && request.method === 'POST') {
+          return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie('', 0) })
+        }
+
+        // ── Everything below requires auth ─────────────────────────────
+        if (!(await isAuthed(request, env))) {
+          return json({ ok: false, error: 'Not authenticated' }, 401)
         }
 
         // List all repair tickets (newest first).

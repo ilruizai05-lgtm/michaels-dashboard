@@ -40,6 +40,16 @@ function Shell() {
   const { state } = useApp()
   const [navOpen, setNavOpen] = useState(false)
 
+  if (state.booting) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-cream">
+        <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-ink-mute">
+          Loading…
+        </span>
+      </div>
+    )
+  }
+
   if (!state.user) return <Login />
 
   return (
