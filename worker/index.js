@@ -2,19 +2,20 @@
 // Michael's Dashboard — backend Worker (Phase 2)
 //
 // Serves the front-end (SPA in ./dist via ASSETS) and the /api/* routes.
-// Persistent data lives in a Cloudflare D1 database (DB binding):
-//   • repairs    — repair tickets
-//   • customers  — built automatically from intake
-//   • activity   — the activity log (who did what, when)
+// Persistent data lives in Cloudflare D1 (DB binding): repairs, customers
+// (built from intake) and the activity log.
 //
-// Access: gated by the DASHBOARD_PASSWORD secret. If unset, the site is open
-// (no lockout). A signed, HttpOnly cookie keeps the session.
-//
-// Rentals and finances are still sample data in the front-end.
+// Access — three roles, each with its own password secret:
+//   • ADMIN_PASSWORD      → role "admin"  (you, the maintainer — full access)
+//   • DASHBOARD_PASSWORD  → role "owner"  (Michael — full access to his shop)
+//   • STAFF_PASSWORD      → role "staff"  (intern — rentals only)
+// If NO password is set, the site is open (no lockout). Sessions use a signed,
+// HttpOnly cookie that carries the role.
 // ─────────────────────────────────────────────────────────────────────────
 
 const SESSION_TTL = 60 * 60 * 24 * 30 // 30 days (seconds)
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const ROLE_LABEL = { admin: 'Admin', owner: 'Michael', staff: 'Staff' }
 
 // ── Seed data (loaded once so the dashboard isn't empty while we build) ──────
 const SEED_REPAIRS = [
@@ -64,19 +65,16 @@ async function ensureSchema(db) {
     const s = db.prepare('INSERT INTO repairs (id, ticket, watch, customer, detail, status, pill, cost, sort_order) VALUES (?,?,?,?,?,?,?,?,?)')
     await db.batch(SEED_REPAIRS.map((r, i) => s.bind(r.id, r.ticket, r.watch, r.customer, r.detail, r.status, r.pill, r.cost, SEED_REPAIRS.length - i)))
   }
-
   const { count: cc } = (await db.prepare('SELECT COUNT(*) AS count FROM customers').first()) || { count: 0 }
   if (cc === 0) {
     const now = Date.now()
     const s = db.prepare('INSERT INTO customers (id, name, contact, watches, last_visit, updated) VALUES (?,?,?,?,?,?)')
     await db.batch(SEED_CUSTOMERS.map((c, i) => s.bind(normalizeName(c.name), c.name, c.contact, c.watches, c.last_visit, now - i * 1000)))
   }
-
   const { count: ac } = (await db.prepare('SELECT COUNT(*) AS count FROM activity').first()) || { count: 0 }
   if (ac === 0) {
     const now = Date.now()
     const s = db.prepare('INSERT INTO activity (id, who, what, kind, ts) VALUES (?,?,?,?,?)')
-    // Stagger timestamps so the newest seed entry is most recent.
     await db.batch(SEED_ACTIVITY.map((a, i) => s.bind(rid('a'), a.who, a.what, a.kind, now - i * 1800 * 1000)))
   }
 }
@@ -85,7 +83,6 @@ async function logActivity(db, who, what, kind) {
   await db.prepare('INSERT INTO activity (id, who, what, kind, ts) VALUES (?,?,?,?,?)').bind(rid('a'), who, what, kind, Date.now()).run()
 }
 
-// Build/refresh a customer record from an intake.
 async function upsertCustomer(db, name, contact) {
   if (!name || !name.trim()) return
   const id = normalizeName(name)
@@ -107,7 +104,7 @@ const json = (data, status = 200, headers = {}) =>
 const enc = new TextEncoder()
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 function timingSafeEqual(a, b) {
-  if (a.length !== b.length) return false
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false
   let d = 0
   for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i)
   return d === 0
@@ -116,19 +113,33 @@ async function hmac(key, data) {
   const k = await crypto.subtle.importKey('raw', enc.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   return b64url(await crypto.subtle.sign('HMAC', k, enc.encode(data)))
 }
-async function makeToken(password) {
-  const payload = b64url(enc.encode(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + SESSION_TTL })))
-  return `${payload}.${await hmac(password, payload)}`
+
+const passwords = (env) => ({ admin: env.ADMIN_PASSWORD, owner: env.DASHBOARD_PASSWORD, staff: env.STAFF_PASSWORD })
+const anyPassword = (env) => { const p = passwords(env); return Boolean(p.admin || p.owner || p.staff) }
+// Sessions are signed with all set passwords combined, so adding/removing a
+// password (or changing one) invalidates existing sessions.
+const signingKey = (env) => { const p = passwords(env); return [p.admin, p.owner, p.staff].filter(Boolean).join('|') }
+function roleForPassword(env, pw) {
+  const p = passwords(env)
+  if (p.admin && timingSafeEqual(pw, p.admin)) return 'admin'
+  if (p.owner && timingSafeEqual(pw, p.owner)) return 'owner'
+  if (p.staff && timingSafeEqual(pw, p.staff)) return 'staff'
+  return null
 }
-async function verifyToken(token, password) {
-  if (!token || !token.includes('.')) return false
+async function makeToken(key, role) {
+  const payload = b64url(enc.encode(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + SESSION_TTL, role })))
+  return `${payload}.${await hmac(key, payload)}`
+}
+async function verifyRole(token, key) {
+  if (!token || !token.includes('.')) return null
   const [payload, sig] = token.split('.')
-  if (!timingSafeEqual(sig, await hmac(password, payload))) return false
+  if (!timingSafeEqual(sig, await hmac(key, payload))) return null
   try {
-    const { exp } = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
-    return typeof exp === 'number' && exp > Math.floor(Date.now() / 1000)
+    const d = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
+    if (typeof d.exp !== 'number' || d.exp <= Math.floor(Date.now() / 1000)) return null
+    return d.role || 'owner' // tokens issued before roles → owner
   } catch {
-    return false
+    return null
   }
 }
 function getCookie(request, name) {
@@ -139,9 +150,11 @@ function getCookie(request, name) {
   return null
 }
 const sessionCookie = (value, maxAge) => `session=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`
-async function isAuthed(request, env) {
-  if (!env.DASHBOARD_PASSWORD) return true
-  return verifyToken(getCookie(request, 'session'), env.DASHBOARD_PASSWORD)
+// Returns the role string ('admin'|'owner'|'staff') or null. Open mode (no
+// password set) grants full access as 'owner'.
+async function getRole(request, env) {
+  if (!anyPassword(env)) return 'owner'
+  return verifyRole(getCookie(request, 'session'), signingKey(env))
 }
 
 export default {
@@ -156,16 +169,18 @@ export default {
         }
 
         if (path === '/api/me' && request.method === 'GET') {
-          return json({ ok: true, authRequired: Boolean(env.DASHBOARD_PASSWORD), authenticated: await isAuthed(request, env) })
+          const role = await getRole(request, env)
+          return json({ ok: true, authRequired: anyPassword(env), authenticated: Boolean(role), role: role || null })
         }
 
         if (path === '/api/login' && request.method === 'POST') {
-          if (!env.DASHBOARD_PASSWORD) return json({ ok: true, open: true })
+          if (!anyPassword(env)) return json({ ok: true, open: true, role: 'owner' })
           const body = await request.json().catch(() => ({}))
-          if (typeof body.password === 'string' && timingSafeEqual(body.password, env.DASHBOARD_PASSWORD)) {
-            const token = await makeToken(env.DASHBOARD_PASSWORD)
-            try { await ensureSchema(env.DB); await logActivity(env.DB, 'Michael', 'Signed in', 'auth') } catch {}
-            return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(token, SESSION_TTL) })
+          const role = typeof body.password === 'string' ? roleForPassword(env, body.password) : null
+          if (role) {
+            const token = await makeToken(signingKey(env), role)
+            try { await ensureSchema(env.DB); await logActivity(env.DB, ROLE_LABEL[role], 'Signed in', 'auth') } catch {}
+            return json({ ok: true, role }, 200, { 'Set-Cookie': sessionCookie(token, SESSION_TTL) })
           }
           return json({ ok: false, error: 'Incorrect password' }, 401)
         }
@@ -174,32 +189,38 @@ export default {
           return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie('', 0) })
         }
 
-        // ── Everything below requires auth ─────────────────────────────
-        if (!(await isAuthed(request, env))) return json({ ok: false, error: 'Not authenticated' }, 401)
+        // ── Below requires a valid session ─────────────────────────────
+        const role = await getRole(request, env)
+        if (!role) return json({ ok: false, error: 'Not authenticated' }, 401)
+
+        // Watch-shop data is for Admin/Owner only — not Staff.
+        const shopOnly = () => role === 'admin' || role === 'owner'
 
         if (path === '/api/repairs' && request.method === 'GET') {
+          if (!shopOnly()) return json({ ok: false, error: 'Not allowed' }, 403)
           await ensureSchema(env.DB)
           const { results } = await env.DB.prepare('SELECT id, ticket, watch, customer, detail, status, pill, cost FROM repairs ORDER BY sort_order DESC').all()
           return json({ ok: true, repairs: results })
         }
 
         if (path === '/api/repairs' && request.method === 'POST') {
+          if (!shopOnly()) return json({ ok: false, error: 'Not allowed' }, 403)
           await ensureSchema(env.DB)
           const r = await request.json()
           if (!r || !r.id) return json({ ok: false, error: 'Missing id' }, 400)
           const { max } = (await env.DB.prepare('SELECT MAX(sort_order) AS max FROM repairs').first()) || { max: 0 }
           await env.DB.prepare('INSERT OR REPLACE INTO repairs (id, ticket, watch, customer, detail, status, pill, cost, sort_order) VALUES (?,?,?,?,?,?,?,?,?)')
             .bind(r.id, r.ticket || '', r.watch || '', r.customer || '', r.detail || '', r.status || '', r.pill || 'gray', r.cost || '—', (max || 0) + 1).run()
-          // Side effects never block the core save.
           try {
             await upsertCustomer(env.DB, r.customer, r.phone || r.contact || '')
-            await logActivity(env.DB, 'Michael', `Logged new intake · ${r.watch || 'watch'} · ${r.customer || 'customer'}`, 'intake')
+            await logActivity(env.DB, ROLE_LABEL[role] || 'Someone', `Logged new intake · ${r.watch || 'watch'} · ${r.customer || 'customer'}`, 'intake')
           } catch {}
           return json({ ok: true, repair: r })
         }
 
         const m = path.match(/^\/api\/repairs\/([^/]+)$/)
         if (m && request.method === 'PATCH') {
+          if (!shopOnly()) return json({ ok: false, error: 'Not allowed' }, 403)
           await ensureSchema(env.DB)
           const id = decodeURIComponent(m[1])
           const body = await request.json()
@@ -208,22 +229,22 @@ export default {
             .bind(body.status || '', body.pill || 'gray', body.detail || '', id).run()
           if (row) {
             try {
-              await logActivity(env.DB, 'Michael', `Updated ${row.watch} · ${row.customer} to "${body.status}"`, 'status')
-              if (body.status === 'Contact for pickup') {
-                await logActivity(env.DB, 'System', `Sent repair-ready SMS to ${row.customer}`, 'automation')
-              }
+              await logActivity(env.DB, ROLE_LABEL[role] || 'Someone', `Updated ${row.watch} · ${row.customer} to "${body.status}"`, 'status')
+              if (body.status === 'Contact for pickup') await logActivity(env.DB, 'System', `Sent repair-ready SMS to ${row.customer}`, 'automation')
             } catch {}
           }
           return json({ ok: true })
         }
 
         if (path === '/api/customers' && request.method === 'GET') {
+          if (!shopOnly()) return json({ ok: false, error: 'Not allowed' }, 403)
           await ensureSchema(env.DB)
           const { results } = await env.DB.prepare('SELECT id, name, contact, watches, last_visit FROM customers ORDER BY updated DESC').all()
           return json({ ok: true, customers: results })
         }
 
         if (path === '/api/activity' && request.method === 'GET') {
+          if (!shopOnly()) return json({ ok: false, error: 'Not allowed' }, 403)
           await ensureSchema(env.DB)
           const { results } = await env.DB.prepare('SELECT id, who, what, kind, ts FROM activity ORDER BY ts DESC LIMIT 100').all()
           return json({ ok: true, activity: results })

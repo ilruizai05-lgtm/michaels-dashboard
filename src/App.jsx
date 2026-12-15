@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { AppProvider, useApp } from './store.jsx'
+import { canSee, homeRoute } from './data/nav.js'
 import Login from './components/Login.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import Topbar from './components/Topbar.jsx'
@@ -15,8 +16,11 @@ import RepairIntake from './pages/RepairIntake.jsx'
 
 function Router() {
   const { state } = useApp()
+  const role = state.user.role
+  // Guard: fall back to the role's home if it can't open the current route.
+  const route = canSee(role, state.route) ? state.route : homeRoute(role)
 
-  switch (state.route) {
+  switch (route) {
     case 'dashboard':
       return <OwnerDashboard />
     case 'watches':
@@ -32,7 +36,7 @@ function Router() {
     case 'activity':
       return <Activity />
     default:
-      return <OwnerDashboard />
+      return <Rentals />
   }
 }
 
