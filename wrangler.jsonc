@@ -2,6 +2,9 @@
   "name": "michaels-dashboard",
   "main": "worker/index.js",
   "compatibility_date": "2025-09-01",
+  // Keep the password secrets set in the Cloudflare dashboard from being
+  // deleted on each Git deploy (Workers Builds otherwise wipes them).
+  "keep_vars": true,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
