@@ -44,6 +44,12 @@ function Shell() {
   const { state } = useApp()
   const [navOpen, setNavOpen] = useState(false)
 
+  const diagBanner = state.diag ? (
+    <div style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 9999, background: state.diag.authRequired ? '#14532d' : '#9b1c1c', color: '#fff', fontFamily: 'ui-monospace, monospace', fontSize: 12, fontWeight: 600, padding: '6px 12px', textAlign: 'center' }}>
+      DIAGNOSTIC — login required: {String(state.diag.authRequired)} · server passwords → admin:{String(state.diag.slots?.admin)} owner:{String(state.diag.slots?.owner)} staff:{String(state.diag.slots?.staff)}
+    </div>
+  ) : null
+
   if (state.booting) {
     return (
       <div className="grid min-h-screen place-items-center bg-cream">
@@ -54,9 +60,11 @@ function Shell() {
     )
   }
 
-  if (!state.user) return <Login />
+  if (!state.user) return (<>{diagBanner}<Login /></>)
 
   return (
+    <>
+    {diagBanner}
     <div className="flex h-screen overflow-hidden bg-cream">
       <Sidebar open={navOpen} onClose={() => setNavOpen(false)} />
       <div className="flex min-w-0 flex-1 flex-col">
@@ -69,6 +77,7 @@ function Shell() {
       </div>
       <Toast />
     </div>
+    </>
   )
 }
 

@@ -89,6 +89,7 @@ const initialState = {
   customers: initialCustomers,
   activity: initialActivity,
   toast: null,
+  diag: null,
 }
 
 let seq = 100
@@ -97,7 +98,7 @@ const nextId = (prefix) => `${prefix}${++seq}`
 function reducer(state, action) {
   switch (action.type) {
     case 'BOOT':
-      return { ...state, booting: false, user: action.user, route: action.route || state.route }
+      return { ...state, booting: false, user: action.user, route: action.route || state.route, diag: action.diag ?? state.diag }
 
     case 'LOGIN':
       return { ...state, user: action.user, route: action.route }
@@ -172,12 +173,13 @@ export function AppProvider({ children }) {
       .then((res) => res.json())
       .then((data) => {
         if (cancelled) return
+        const diag = data ? { authRequired: data.authRequired, slots: data.slots || null } : null
         if (data && data.ok && (!data.authRequired || data.authenticated)) {
           const role = data.role || 'owner'
-          dispatch({ type: 'BOOT', user: accountFor(role), route: homeRoute(role) })
+          dispatch({ type: 'BOOT', user: accountFor(role), route: homeRoute(role), diag })
           loadAll(dispatch, role)
         } else {
-          dispatch({ type: 'BOOT', user: null })
+          dispatch({ type: 'BOOT', user: null, diag })
         }
       })
       .catch(() => {

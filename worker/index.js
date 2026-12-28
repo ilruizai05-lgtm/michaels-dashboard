@@ -170,7 +170,15 @@ export default {
 
         if (path === '/api/me' && request.method === 'GET') {
           const role = await getRole(request, env)
-          return json({ ok: true, authRequired: anyPassword(env), authenticated: Boolean(role), role: role || null })
+          const p = passwords(env)
+          return json({
+            ok: true,
+            authRequired: anyPassword(env),
+            authenticated: Boolean(role),
+            role: role || null,
+            // Diagnostic only (booleans, never values): which password secrets the live Worker can see.
+            slots: { admin: Boolean(p.admin), owner: Boolean(p.owner), staff: Boolean(p.staff) },
+          })
         }
 
         if (path === '/api/login' && request.method === 'POST') {
