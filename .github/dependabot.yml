@@ -1,0 +1,20 @@
+# Dependabot checks this project's packages every Monday morning and opens
+# a pull request when something is out of date. Nothing changes on the live
+# site until a pull request is reviewed and merged.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 5
+    groups:
+      # Bundle small, low-risk updates into one pull request.
+      # Major version jumps still get their own.
+      small-updates:
+        update-types:
+          - "minor"
+          - "patch"
